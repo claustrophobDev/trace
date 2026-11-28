@@ -1,0 +1,83 @@
+name: Build Trace
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            package: Trace-win-x64
+            archive: Trace-win-x64.zip
+          - runner: ubuntu-24.04
+            package: Trace-linux-x64
+            archive: Trace-linux-x64.tar.gz
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install aqtinstall==3.3.0
+      - name: Build and test on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m aqt install-qt windows desktop 6.8.3 win64_msvc2022_64 -O .qt -m qtwebsockets
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module "$vs/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          $qt = (Resolve-Path '.qt/6.8.3/msvc2022_64').Path
+          $originalPath = $env:PATH
+          $env:PATH = "$qt/bin;$originalPath"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=$qt"
+          cmake --build build --parallel 4
+          ctest --test-dir build --output-on-failure
+          cmake --install build --prefix "$PWD/dist"
+          $env:PATH = $originalPath
+          $env:QT_FORCE_STDERR_LOGGING = '1'
+          $process = Start-Process -FilePath (Resolve-Path 'dist/bin/Trace.exe') -ArgumentList '--smoke' -PassThru -RedirectStandardError trace-smoke.log
+          if (!$process.WaitForExit(15000)) { Stop-Process -Id $process.Id; throw 'Trace did not finish its smoke test' }
+          Get-Content trace-smoke.log
+          if ($process.ExitCode -ne 0) { throw "Trace exited with code $($process.ExitCode)" }
+          Compress-Archive -Path 'dist/*' -DestinationPath 'Trace-win-x64.zip'
+      - name: Build and test on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libgl1-mesa-dev libx11-xcb1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 \
+            libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-sync1 \
+            libxcb-xfixes0 libxcb-xinerama0 libxcb-xinput0 libxcb-xkb1 xvfb xauth patchelf
+          python -m aqt install-qt linux desktop 6.8.3 linux_gcc_64 -O .qt -m qtwebsockets
+          qt="$PWD/.qt/6.8.3/gcc_64"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$qt"
+          cmake --build build --parallel 4
+          ctest --test-dir build --output-on-failure
+          cmake --install build --prefix "$PWD/dist"
+          if ! xvfb-run -a env QT_QUICK_BACKEND=software ./dist/bin/Trace --smoke; then
+            find dist -name libqxcb.so -exec ldd {} \;
+            exit 1
+          fi
+          tar -czf Trace-linux-x64.tar.gz -C dist .
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ${{ matrix.package }}
+          path: ${{ matrix.archive }}
+          if-no-files-found: error
+          compression-level: 0

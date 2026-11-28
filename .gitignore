@@ -1,0 +1,10 @@
+/.tools/
+/build*/
+/artifacts/
+/.idea/
+/.vscode/
+*.user
+*.db
+*.db-*
+/aqtinstall.log
+__pycache__/
